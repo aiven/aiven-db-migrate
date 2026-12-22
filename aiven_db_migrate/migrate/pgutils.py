@@ -61,7 +61,12 @@ def validate_pg_identifier_length(ident: str):
 
 
 def create_connection_string(conn_info: Dict[str, Any]) -> str:
-    return " ".join("{}='{}'".format(k, str(v).replace("'", "\\'")) for k, v in sorted(conn_info.items()) if v)
+    def escape(value: Any) -> str:
+        # In a libpq connection string, both backslashes and single quotes inside
+        # quoted values must be escaped with a backslash.
+        return str(value).replace("\\", "\\\\").replace("'", "\\'")
+
+    return " ".join("{}='{}'".format(k, escape(v)) for k, v in sorted(conn_info.items()) if v)
 
 
 def get_connection_info(info) -> Dict[str, Any]:
@@ -82,14 +87,17 @@ def parse_connection_string_libpq(connection_string: str) -> Dict[str, Any]:
     Parse a postgresql connection string as defined in
     http://www.postgresql.org/docs/current/static/libpq-connect.html#LIBPQ-CONNSTRING
     """
+    whitespace = " \t\n\r\v\f"
     fields = {}
     while True:
-        connection_string = connection_string.strip()
+        connection_string = connection_string.lstrip(whitespace)
         if not connection_string:
             break
         if "=" not in connection_string:
             raise ValueError(f"expecting key=value format in connection_string fragment {connection_string!r}")
         key, rem = connection_string.split("=", 1)
+        key = key.strip(whitespace)
+        rem = rem.lstrip(whitespace)
         if rem.startswith("'"):
             asis, value = False, ""
             for i in range(1, len(rem)):
@@ -106,11 +114,20 @@ def parse_connection_string_libpq(connection_string: str) -> Dict[str, Any]:
                 raise ValueError(f"invalid connection_string fragment {rem!r}")
             connection_string = rem[i + 1:]  # pylint: disable=undefined-loop-variable
         else:
-            res = rem.split(None, 1)
-            if len(res) > 1:
-                value, connection_string = res
+            asis, value = False, ""
+            for i, char in enumerate(rem):
+                if asis:
+                    value += char
+                    asis = False
+                elif char in whitespace:
+                    connection_string = rem[i:]
+                    break
+                elif char == "\\":
+                    asis = True
+                else:
+                    value += char
             else:
-                value, connection_string = rem, ""
+                connection_string = ""
         fields[key] = value
     return fields
 

@@ -9,8 +9,8 @@ apt-get -y update
 ln -fs /usr/share/zoneinfo/America/New_York /etc/localtime
 apt install -y lsb-release wget gnupg tzdata git make rpm python3-pip libpq-dev jq
 dpkg-reconfigure --frontend noninteractive tzdata
-echo "deb http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list
-wget --quiet -O - https://www.postgresql.org/media/keys/ACCC4CF8.asc | apt-key add -
+wget --quiet -O - https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor --yes -o /usr/share/keyrings/postgresql-archive-keyring.gpg
+echo "deb [signed-by=/usr/share/keyrings/postgresql-archive-keyring.gpg] http://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" > /etc/apt/sources.list.d/pgdg.list
 apt-get -y update
 apt-get install -y \
   postgresql-{13,14,15,16,17} \
