@@ -1,7 +1,10 @@
 # Copyright (c) 2020 Aiven, Helsinki, Finland. https://aiven.io/
 
-from aiven_db_migrate.migrate.pgutils import find_pgbin_dir, validate_pg_identifier_length
+from aiven_db_migrate.migrate.pgutils import (
+    create_connection_string, find_pgbin_dir, parse_connection_string_libpq, validate_pg_identifier_length
+)
 from pathlib import Path
+from psycopg2.extensions import parse_dsn
 from test.utils import random_string
 
 import pytest
@@ -56,3 +59,43 @@ def test_validate_pg_identifier_length():
     with pytest.raises(ValueError) as err:
         validate_pg_identifier_length(ident)
     assert str(err.value) == f"PostgreSQL max identifier length is 63, len('{ident}') = 64"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "plain",
+        "with 'single quotes'",
+        "with \\backslash",
+        "trailing\\",
+        "\\'",
+        "with \\'both\\' and spaces",
+    ],
+)
+def test_create_connection_string_escapes_libpq_values(value: str):
+    conn_info = {"host": "db.example.com", "dbname": value}
+    conn_str = create_connection_string(conn_info)
+    # parse_dsn uses libpq's own connection string parser
+    assert parse_dsn(conn_str) == conn_info
+    assert parse_connection_string_libpq(conn_str) == conn_info
+
+
+@pytest.mark.parametrize(
+    "conn_str",
+    [
+        "application_name=demo\\tag host=db.example.com",
+        "dbname=foo\\ bar host=db.example.com",
+        "dbname=foo\\ ",
+        "dbname=a\\\\b host=db.example.com",
+        "dbname='a\\tb' host='db.example.com'",
+        "dbname='a\\\\b' host='db.example.com'",
+        "host= db.example.com dbname=test",
+        "host = db.example.com dbname=test",
+        "password=\u00a0abc",
+    ],
+)
+def test_connection_string_round_trip(conn_str: str):
+    expected = parse_dsn(conn_str)
+    parsed = parse_connection_string_libpq(conn_str)
+    assert parsed == expected
+    assert parse_dsn(create_connection_string(parsed)) == expected

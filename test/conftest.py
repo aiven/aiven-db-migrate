@@ -12,7 +12,7 @@ from functools import partial, wraps
 from packaging.version import Version
 from pathlib import Path
 from psycopg2.extras import LogicalReplicationConnection, ReplicationCursor
-from test.utils import PGRunner, SUPPORTED_PG_VERSIONS
+from test.utils import PGRunner, random_string, SUPPORTED_PG_VERSIONS
 from typing import Callable, cast, Iterator, List, Tuple, TypeVar
 from unittest.mock import patch
 
@@ -47,7 +47,9 @@ def setup_pg(tmp: Path, pgversion: str, *, with_gatekeeper: bool = False, system
 
     # create test users
     pg.create_superuser()
-    pg.create_user(username=pg.testuser)
+    pg.testuser_password = random_string()
+    pg.create_user(username=pg.testuser, password=pg.testuser_password)
+    pg.make_hba_conf(dbname="all", user=pg.testuser, auth="scram-sha-256").reload()
 
     try:
         yield pg
@@ -171,6 +173,25 @@ def clean_replication_slots_for_runner(pg_runner: PGRunner) -> Callable[[Callabl
     return clean_replication_slots
 
 
+def grant_aiven_extras_privileges_for_runner(pg_runner: PGRunner) -> Callable[[Callable[..., R]], Callable[..., R]]:
+    """Parametrized decorator to grant aiven_extras privileges after target db refresh."""
+    def grant_aiven_extras_privileges(function: Callable[..., R]) -> Callable[..., R]:
+        @wraps(function)
+        def wrapper(self: PGTarget, *args, **kwargs) -> R:
+            result = function(self, *args, **kwargs)
+            if result:
+                db = kwargs.get("db")
+                if db is None and args:
+                    db = args[0]
+                if db is not None:
+                    pg_runner.grant_aiven_extras_access(dbname=db.dbname, grantee=pg_runner.testuser)
+            return result
+
+        return wrapper
+
+    return grant_aiven_extras_privileges
+
+
 @contextmanager
 def make_pg_source_and_target(request: FixtureRequest) -> Iterator[Tuple[PGRunner, PGRunner]]:
     """Returns a fixture parametrized on the union of all source and target pg versions.
@@ -191,7 +212,9 @@ def make_pg_source_and_target(request: FixtureRequest) -> Iterator[Tuple[PGRunne
     # slot is still active, which causes the drop to fail. In the cleanup, it is executed after all
     # connections are closed, so it should always succeed.
     patched_create_subscription = clean_replication_slots_for_runner(target)(PGTarget.create_subscription)
-    with patch("aiven_db_migrate.migrate.pgmigrate.PGTarget.create_subscription", patched_create_subscription):
+    patched_refresh_db = grant_aiven_extras_privileges_for_runner(target)(PGTarget.refresh_db)
+    with patch("aiven_db_migrate.migrate.pgmigrate.PGTarget.create_subscription", patched_create_subscription
+               ), patch("aiven_db_migrate.migrate.pgmigrate.PGTarget.refresh_db", patched_refresh_db):
         if request.cls:
             request.cls.source = source
             request.cls.target = target
@@ -204,6 +227,8 @@ def make_pg_source_and_target(request: FixtureRequest) -> Iterator[Tuple[PGRunne
                 cleanup()
             source.cleanups.clear()
             target.cleanups.clear()
+            target.drop_replication_objects()
+            source.drop_replication_objects()
             # cleanup created db's
             source.drop_dbs()
             target.drop_dbs()

@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from packaging.version import Version
 from pathlib import Path
+from psycopg2 import sql
 from psycopg2._psycopg import connection
 from psycopg2.extras import RealDictCursor
 from typing import Any, Callable, Dict, Iterator, List, Tuple
@@ -14,6 +15,7 @@ from typing import Any, Callable, Dict, Iterator, List, Tuple
 import datetime
 import logging
 import psycopg2
+import psycopg2.errors
 import random
 import re
 import string
@@ -181,6 +183,7 @@ class PGRunner:
         self.pgversion = pgversion
         self.pgport = pgport
         self.pgdata = pgdata
+        self.testuser_password: str | None = None
         self.cleanups = list()
 
     def init(self) -> PGRunner:
@@ -217,6 +220,7 @@ class PGRunner:
                 autovacuum="off",
                 # extensions whitelisting, https://github.com/dimitri/pgextwlist
                 session_preload_libraries="'pgextwlist'",
+                password_encryption="'scram-sha-256'",
             )
             config.update(kwargs)
             lines = ["{} = {}\n".format(key, val) for key, val in sorted(config.items())]
@@ -297,7 +301,15 @@ class PGRunner:
         )
         subprocess.run(cmd, check=True)
 
-    def create_user(self, *, username: str, createdb: bool = True, createrole: bool = True, replication: bool = True):
+    def create_user(
+        self,
+        *,
+        username: str,
+        createdb: bool = True,
+        createrole: bool = True,
+        replication: bool = True,
+        password: str = None
+    ):
         cmd = (
             self.pgbin / "createuser",
             "-h",
@@ -310,6 +322,9 @@ class PGRunner:
             username,
         )
         subprocess.run(cmd, check=True)
+        if password is not None:
+            with self.cursor(username=self.superuser) as cur:
+                cur.execute(f"ALTER ROLE {username} PASSWORD %s", (password, ))
 
     def create_role(
         self,
@@ -376,12 +391,15 @@ class PGRunner:
             username = self.testuser
         if dbname is None:
             dbname = self.defaultdb
-        return {
+        conn_info = {
             "dbname": dbname,
             "host": self.pgdata,
             "port": self.pgport,
             "user": username,
         }
+        if username == self.testuser and self.testuser_password:
+            conn_info["password"] = self.testuser_password
+        return conn_info
 
     def super_conn_info(self, *, dbname: str = None) -> Dict[str, Any]:
         return self.conn_info(username=self.superuser, dbname=dbname)
@@ -483,15 +501,40 @@ class PGRunner:
         with self.cursor(username=self.superuser, dbname=dbname) as cur:
             cur.execute(sql)
 
+    def grant_aiven_extras_access(self, *, dbname: str, grantee: str) -> bool:
+        extname = "aiven_extras"
+        with self.cursor(username=self.superuser, dbname=dbname) as cur:
+            cur.execute("SELECT 1 FROM pg_catalog.pg_extension WHERE extname = %s", (extname, ))
+            if cur.fetchone() is None:
+                return False
+            cur.execute(f"GRANT USAGE ON SCHEMA {extname} TO {grantee}")
+            cur.execute(f"GRANT SELECT ON aiven_extras.pg_stat_replication TO {grantee}")
+            cur.execute(f"GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA {extname} TO {grantee}")
+            grant_pg16_access = Version(self.pgversion) >= Version("16") and grantee != self.superuser
+            if grant_pg16_access:
+                cur.execute(f"GRANT CREATE ON DATABASE {dbname} TO {grantee}")
+                cur.execute(f"GRANT pg_create_subscription TO {grantee}")
+        if grant_pg16_access:
+            self.cleanups.append(lambda: self.revoke_aiven_extras_pg16_access(dbname=dbname, grantee=grantee))
+        return True
+
+    def revoke_aiven_extras_pg16_access(self, *, dbname: str, grantee: str) -> None:
+        if Version(self.pgversion) < Version("16") or grantee == self.superuser:
+            return
+        try:
+            with self.cursor(username=self.superuser, dbname=dbname) as cur:
+                cur.execute(f"REVOKE CREATE ON DATABASE {dbname} FROM {grantee}")
+        except psycopg2.ProgrammingError:
+            pass
+        with self.cursor(username=self.superuser) as cur:
+            cur.execute(f"REVOKE pg_create_subscription FROM {grantee}")
+
     def have_aiven_extras(self, *, dbname: str, grantee: str = None):
         if grantee is None:
             grantee = self.testuser
         extname = "aiven_extras"
         if self.create_extension(extname=extname, dbname=dbname, grantee=grantee):
-            # grant schema usage and select on view
-            with self.cursor(username=self.superuser, dbname=dbname) as cur:
-                cur.execute(f"GRANT USAGE ON SCHEMA {extname} TO {grantee}")
-                cur.execute(f"GRANT SELECT ON aiven_extras.pg_stat_replication TO {grantee}")
+            self.grant_aiven_extras_access(dbname=dbname, grantee=grantee)
             return True
         return False
 
@@ -525,6 +568,46 @@ class PGRunner:
 
     def add_cleanup(self, cleanup: Callable):
         self.cleanups.append(cleanup)
+
+    def drop_replication_objects(self) -> None:
+        """Drop any leftover subscriptions, defaultdb publications, and replication slots."""
+        with self.cursor(username=self.superuser) as cur:
+            cur.execute(
+                """
+                SELECT s.subname, d.datname
+                FROM pg_catalog.pg_subscription s
+                JOIN pg_catalog.pg_database d ON (d.oid = s.subdbid)
+                """
+            )
+            subs = cur.fetchall()
+        for sub in subs:
+            subname = sql.Identifier(sub["subname"])
+            with self.cursor(username=self.superuser, dbname=sub["datname"]) as cur:
+                cur.execute(sql.SQL("ALTER SUBSCRIPTION {} DISABLE").format(subname))
+                cur.execute(sql.SQL("ALTER SUBSCRIPTION {} SET (slot_name = NONE)").format(subname))
+                cur.execute(sql.SQL("DROP SUBSCRIPTION {}").format(subname))
+
+        with self.cursor(username=self.superuser, dbname=self.defaultdb) as cur:
+            cur.execute("SELECT pubname FROM pg_catalog.pg_publication")
+            pubs = cur.fetchall()
+            for pub in pubs:
+                cur.execute(sql.SQL("DROP PUBLICATION IF EXISTS {}").format(sql.Identifier(pub["pubname"])))
+
+        with self.cursor(username=self.superuser) as cur:
+            cur.execute("SELECT slot_name FROM pg_catalog.pg_replication_slots")
+            slots = cur.fetchall()
+            for slot in slots:
+                deadline = time.monotonic() + 5.0
+                while True:
+                    try:
+                        cur.execute("SELECT pg_catalog.pg_drop_replication_slot(%s)", (slot["slot_name"], ))
+                        break
+                    except psycopg2.errors.ObjectInUse:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.1)
+                    except psycopg2.errors.UndefinedObject:
+                        break
 
 
 @contextmanager
